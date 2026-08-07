@@ -1,0 +1,39 @@
+{
+  "name": "dwright",
+  "version": "0.1.0",
+  "description": "Runtime-free CDP browser-agent harness for DonutBrowser anti-detect profiles. Token-efficient accessibility snapshots, human-like synthesized input, automatic profile/port discovery.",
+  "main": "src/norun.js",
+  "bin": {
+    "dwright": "./cli.js"
+  },
+  "scripts": {
+    "list": "node cli.js list",
+    "bench": "node src/bench.js https://news.ycombinator.com https://en.wikipedia.org/wiki/Web_scraping",
+    "e2e": "node src/e2e-norun.js",
+    "perf": "node src/perf.js"
+  },
+  "keywords": [
+    "cdp",
+    "chrome-devtools-protocol",
+    "browser-automation",
+    "ai-agent",
+    "llm",
+    "anti-detect",
+    "donutbrowser",
+    "accessibility-tree",
+    "playwright",
+    "agent-harness"
+  ],
+  "author": "dix105",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dix105/dwright.git"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "playwright-core": "^1.55.0"
+  }
+}

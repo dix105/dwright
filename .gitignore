@@ -1,0 +1,9 @@
+node_modules/
+*.log
+*.jpg
+*.png
+proof.*
+shot.*
+test-*.js
+.env
+.DS_Store
