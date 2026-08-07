@@ -163,7 +163,8 @@ requests before rotating. `rotate()` polls until the exit IP actually changes ra
 assuming a fixed delay, and treats a dropped connection on the trigger call as success
 (the dongle often kills the socket as it reboots).
 
-Measured on a live rotation: `27.61.167.108` -> `106.222.52.222`.
+Verified on a live rotation: the exit IP changed to a different carrier address
+within ~45s of triggering the reboot.
 
 ## Running on a Linux server (headless host, headed browser)
 
@@ -231,6 +232,54 @@ window.outerHeight 1048 vs innerHeight 961    <- real chrome UI offset
 The locale matching is worth calling out: with the proxy attached, the browser's reported
 languages changed on their own to match the exit IP's country. Locale/timezone/IP agreement
 is one of the most-checked consistency signals, and it came free.
+
+## Remote viewing (watching the browser, solving CAPTCHAs)
+
+Automation runs fine unattended, but sometimes a human needs the screen: creating a
+fingerprinted profile, completing a login, or solving a CAPTCHA the agent cannot.
+Neither case needs a desktop — run a genuinely headed browser on a virtual display and
+view it over VNC.
+
+Two paths, both in `scripts/`:
+
+```bash
+./scripts/launch-visible.sh    # Xvfb + x11vnc   — simple, works anywhere
+./scripts/launch-wayvnc.sh     # sway + wayvnc   — much lower latency
+```
+
+Measured on the same host, 1920x1080, localhost, screen actively scrolling:
+
+| | x11vnc | wayvnc |
+|---|---|---|
+| full frame | 825.8 ms | **42.2 ms** |
+| p50 incremental | 24.0 ms | **1.1 ms** |
+| p95 incremental | **296.5 ms** | 495.1 ms |
+| bytes/update | 23.9 KB | **16.6 KB** |
+
+The gap is architectural: x11vnc polls the X server for damage, while wayvnc receives
+frames from the compositor via `wlr-screencopy` as they are produced.
+
+**Which to use.** If a person watches the screen or solves CAPTCHAs, use wayvnc — the
+p50 is what they feel, and 1.1 ms versus 24 ms is the difference between responsive and
+laggy. For unattended automation nobody sees either number, so x11vnc's simpler setup
+(no compositor, no seat) is the better default. x11vnc also wins the p95 tail.
+
+**Fingerprint identity is unaffected by either choice.** The browser's GPU/canvas
+identity is generated per *profile directory* on first launch and persists there —
+verified by running the same profile repeatedly (identical values) and by launching
+three fresh copies, which produced three different GPUs including one that was still an
+X11 client. Moving an existing profile between X11 and Wayland changes nothing.
+*Copying* a profile directory does mint a new identity, so copy deliberately.
+
+Full methodology, raw benchmark output, and a 58-row fingerprint diff are in
+[WAYVNC_COMPARISON.md](WAYVNC_COMPARISON.md), including a known Chromium bug where
+`window.outerWidth` under Wayland reports 980 despite a correct 1920-wide surface.
+
+Both scripts bind VNC to localhost only. Reach them over an SSH tunnel:
+
+```bash
+ssh -N -L 5901:127.0.0.1:5901 user@server
+```
 
 ## Install
 
@@ -493,6 +542,10 @@ src/bench.js                token benchmark: raw a11y tree vs compressed
 src/e2e-norun.js            end-to-end proof against a live profile
 src/perf.js                 snapshot latency benchmark
 src/identity.js             exit IP / fingerprint verification
+scripts/launch-visible.sh   headed browser on Xvfb + x11vnc
+scripts/launch-wayvnc.sh    headed browser on sway + wayvnc (lower latency)
+examples/vnc-bench.js       RFB framebuffer latency benchmark
+examples/vnc-load.js        keeps the screen changing while benchmarking
 src/apitap.js               capture + replay the site's own API calls
 src/skills.js               autoInject: context-triggered site-pack loading
 src/ratelimit.js            serial pacing for detection-sensitive endpoints
