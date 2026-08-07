@@ -83,25 +83,154 @@ news.ycombinator.com        5,519 chars | 158 refs | 125 visible | 751 ms   (99.
 wikipedia.org/Web_scraping 14,057 chars | 349 refs |  86 visible | 921 ms
 ```
 
-**Latency.** A naive implementation calling `DOM.getBoxModel` per element took
-**26,134 ms** per snapshot over an SSH tunnel. Batching all geometry into a single
-`DOMSnapshot.captureSnapshot({ includeDOMRects: true })` call brought it to **751 ms —
-35× faster**, with geometry resolved for 158/158 elements.
+**Latency.** Three separate wins, each measured:
+
+1. A naive implementation calling `DOM.getBoxModel` per element took **26,134 ms** per
+   snapshot over an SSH tunnel. Batching all geometry into a single
+   `DOMSnapshot.captureSnapshot({ includeDOMRects: true })` call brought it to **751 ms —
+   35× faster**, geometry resolved for 158/158 elements.
+
+2. The three CDP reads (`getFullAXTree`, `captureSnapshot`, `getLayoutMetrics`) are
+   independent but were awaited sequentially. They genuinely overlap on one WebSocket —
+   verified, not assumed: **690 ms serial -> 324 ms parallel (2.1×)**. Viewport
+   *dimensions* are now cached; scroll offset is not (it changes constantly) and instead
+   comes free from `DOMSnapshot.scrollOffsetY`.
+
+3. **Where the harness runs matters more than any code change.** Profiling showed 99.6% of
+   snapshot latency was waiting on CDP and only 2.6 ms was local processing. Measured
+   round-trip to the same endpoint: **470 ms through an SSH tunnel vs 0.6 ms on the
+   browser's own host** — ~780× difference.
+
+```
+Hacker News snapshot
+  original (tunnel, sequential)     617.8 ms
+  + parallel + viewport cache       379   ms
+  + running on the browser's host    77   ms      = 8.0x total
+```
+
+The lesson generalises: before rewriting a harness in a faster language, profile it. Here
+the host language accounted for 0.4% of the time.
 
 **Identity preservation.** The profile's fingerprint and proxy stay fully intact:
 
 ```
-exit IP   106.205.250.104
-geo       Bharti Airtel Limited — Ahmedabad, Gujarat, India
-tz        Asia/Kolkata
+exit IP   <mobile carrier IP>
+geo       mobile carrier, matching the profile's timezone
 flags     mobile=true  proxy=false  hosting=false
 ```
 
 The harness itself ran on a datacenter host whose IP never appeared in any request.
-Sites served locale-appropriate content (Hindi UI), confirming the fingerprint's
-timezone/language and the proxy's geo stayed consistent.
+Sites served locale-appropriate content, confirming the fingerprint's timezone/language
+and the proxy's geo stayed consistent.
 
 ---
+
+## Why a mobile proxy
+
+Exit IP is the single biggest factor in how often you see a CAPTCHA — bigger than any
+fingerprint tweak.
+
+Datacenter IPs (AWS, Hetzner, DigitalOcean) are published in public ASN ranges. Cloudflare
+and friends know exactly which blocks belong to hosting providers, and traffic from them
+gets challenged aggressively because almost none of it is a real person.
+
+Mobile carrier IPs are the opposite. Carriers put thousands of real subscribers behind a
+handful of addresses via CGNAT, so blocking one IP punishes a crowd of genuine users.
+Anti-bot systems know this and are far more permissive. Same automation, same fingerprint,
+dramatically fewer challenges — purely because of where the packets appear to come from.
+
+A 4G/5G dongle proxy also gives you something datacenter IPs never do: **rotation**. If an
+IP does get burned, reboot the dongle and the carrier hands you a fresh one.
+
+`src/proxy-auth.js` and `src/rotate.js` support this pattern:
+
+```bash
+cp .env.example .env.local     # fill in your proxy credentials
+node src/proxy-auth.js &       # local shim, injects auth for the browser
+
+node src/rotate.js --check     # print current exit IP
+node src/rotate.js             # rotate and wait for the new IP
+```
+
+Why the shim exists: Chromium's `--proxy-server` flag **cannot carry credentials**, and the
+usual workaround (answering `Fetch.authRequired` over CDP) is fragile on a gated profile.
+So `proxy-auth.js` runs a tiny local proxy that accepts unauthenticated connections from
+the browser and injects `Proxy-Authorization` on the way upstream, handling both CONNECT
+tunnels and plain HTTP. Launch the browser with `--proxy-server=http://127.0.0.1:8899`.
+
+Rotation reboots the dongle: it takes ~30-45s and drops in-flight traffic, so drain your
+requests before rotating. `rotate()` polls until the exit IP actually changes rather than
+assuming a fixed delay, and treats a dropped connection on the trigger call as success
+(the dongle often kills the socket as it reboots).
+
+Measured on a live rotation: `27.61.167.108` -> `106.222.52.222`.
+
+## Running on a Linux server (headless host, headed browser)
+
+You do **not** need a desktop. `--headless` is detectable in dozens of ways; instead run a
+genuinely headed browser against a virtual X display. Chrome renders normally — real
+window, real compositor, real dimensions — there's simply no monitor attached.
+
+```bash
+sudo apt-get install -y xvfb mesa-vulkan-drivers libgl1-mesa-dri libglx-mesa0
+
+xvfb-run -a --server-args="-screen 0 1920x1080x24 +extension GLX +extension RANDR +render"   ./chrome     --remote-debugging-port=9333 --remote-debugging-address=127.0.0.1     --user-data-dir=/tmp/profile-1 --no-first-run --no-sandbox     --use-gl=angle --use-angle=swiftshader --enable-unsafe-swiftshader     --proxy-server=http://127.0.0.1:8899
+```
+
+### The WebGL trap (and its fix)
+
+Out of the box on a GPU-less server you get:
+
+```
+WebGL Vendor    Canvas has no webgl context
+WebGL Renderer  Canvas has no webgl context
+```
+
+That is a loud bot signal — real browsers always have WebGL. The cause is that Chromium's
+Linux portable build ships `libvk_swiftshader.so` but **no Vulkan ICD manifest**, so ANGLE
+cannot find its own software renderer. Pointing `VK_ICD_FILENAMES` at Mesa's lavapipe makes
+it worse (`Internal Vulkan error (-7): A requested extension is not supported`).
+
+Write the missing manifest next to the browser binary:
+
+```json
+{
+  "file_format_version": "1.0.0",
+  "ICD": {
+    "library_path": "/abs/path/to/browser/libvk_swiftshader.so",
+    "api_version": "1.0.5"
+  }
+}
+```
+
+then launch with `VK_ICD_FILENAMES=/abs/path/to/browser/vk_swiftshader_icd.json`. Result:
+
+```
+WebGL Vendor    Google Inc. (NVIDIA Corporation)
+WebGL Renderer  ANGLE (NVIDIA Corporation, NVIDIA GeForce RTX 3060/PCIe/SSE2, OpenGL ES 3.2)
+```
+
+### Bot-detection results on a Linux server
+
+Real output from `bot.sannysoft.com`, driven by this harness through a mobile proxy:
+
+```
+WebDriver (New)             missing (passed)
+WebDriver Advanced          passed
+Chrome (New)                present (passed)
+Plugins Length              5
+Plugins is of type          PluginArray (passed)
+Languages                   hi-IN,hi          <- matched the proxy geo automatically
+WebGL Vendor                Google Inc. (NVIDIA Corporation)
+PHANTOM_* / HEADCHR_*       all ok
+CHR_DEBUG_TOOLS             ok                <- CDP attachment not detected
+VIDEO_CODECS                h264 "probably"
+window.outerHeight 1048 vs innerHeight 961    <- real chrome UI offset
+```
+
+The locale matching is worth calling out: with the proxy attached, the browser's reported
+languages changed on their own to match the exit IP's country. Locale/timezone/IP agreement
+is one of the most-checked consistency signals, and it came free.
 
 ## Install
 
@@ -273,9 +402,13 @@ src/bench.js                token benchmark: raw a11y tree vs compressed
 src/e2e-norun.js            end-to-end proof against a live profile
 src/perf.js                 snapshot latency benchmark
 src/identity.js             exit IP / fingerprint verification
+src/proxy-auth.js           local shim injecting proxy credentials for the browser
+src/rotate.js               mobile-IP rotation + exit-IP check
 src/probe-cdp.js            which CDP methods a profile allows/blocks
 src/probe-alternatives.js   proves DOM-domain querying works while Runtime is gated
 examples/structured-extract.js   multi-page structured extraction + synthesis
+examples/parallel-test.js        proves CDP calls overlap; measures the gain
+examples/profile-time.js         splits CDP wait vs local processing time
 ```
 
 `snapshot.js` and `dwright.js` target ordinary Chromium where `Runtime` is available.

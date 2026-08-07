@@ -46,6 +46,14 @@ class NoRunSession {
     this.page = null;
     this.client = null;
     this.refs = new Map(); // ref -> { backendDOMNodeId, role, name, box }
+    // Viewport dimensions (clientWidth/Height) change rarely; scrollY changes often.
+    // Cache only dimensions — scroll comes from DOMSnapshot.scrollOffsetY (or layout).
+    this._vpCache = null; // { vpW, vpH } | null
+  }
+
+  /** Drop cached viewport dimensions (call after resize or when dims may be stale). */
+  invalidateViewportCache() {
+    this._vpCache = null;
   }
 
   async attach(endpoint) {
@@ -102,6 +110,7 @@ class NoRunSession {
     await loaded;
     await this._sleep(settle);
     this.refs.clear();
+    this._vpCache = null; // new document; dimensions may change
     if (this.q) this.q.reset(); // cached DOM document is stale after navigation
     return res;
   }
@@ -136,44 +145,55 @@ class NoRunSession {
   }
 
   /**
+   * Index backendNodeId -> box from an already-fetched DOMSnapshot.
+   * If wanted is null, index every node with a valid box.
+   */
+  _indexBoxesFromSnapshot(snap, wanted = null) {
+    const out = new Map();
+    if (!snap || !snap.documents) return out;
+    for (const doc of snap.documents) {
+      const nodes = doc.nodes;
+      const layout = doc.layout;
+      if (!nodes || !layout || !layout.nodeIndex || !layout.bounds) continue;
+      const backendArr = nodes.backendNodeId || [];
+      for (let i = 0; i < layout.nodeIndex.length; i++) {
+        const nodeIdx = layout.nodeIndex[i];
+        const backendId = backendArr[nodeIdx];
+        if (backendId === undefined) continue;
+        if (wanted && !wanted.has(backendId)) continue;
+        const b = layout.bounds[i];
+        if (!b || b.length < 4) continue;
+        const [x, y, w, h] = b;
+        if (w < 1 || h < 1) continue;
+        out.set(backendId, {
+          x: Math.round(x + w / 2),
+          y: Math.round(y + h / 2),
+          w: Math.round(w),
+          h: Math.round(h),
+          top: Math.round(y),
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
    * Batch geometry lookup. One DOMSnapshot call gives us every node's bounds,
    * instead of N sequential DOM.getBoxModel round trips (which cost ~150ms each
    * over an SSH tunnel and made snapshots take 26s).
    */
   async _boxesBatch(backendIds) {
     const wanted = new Set(backendIds);
-    const out = new Map();
     try {
       const snap = await this.client.send('DOMSnapshot.captureSnapshot', {
         computedStyles: [],
         includeDOMRects: true,
       });
-      for (const doc of snap.documents) {
-        const nodes = doc.nodes;
-        const layout = doc.layout;
-        if (!nodes || !layout || !layout.nodeIndex || !layout.bounds) continue;
-        const backendArr = nodes.backendNodeId || [];
-        for (let i = 0; i < layout.nodeIndex.length; i++) {
-          const nodeIdx = layout.nodeIndex[i];
-          const backendId = backendArr[nodeIdx];
-          if (backendId === undefined || !wanted.has(backendId)) continue;
-          const b = layout.bounds[i];
-          if (!b || b.length < 4) continue;
-          const [x, y, w, h] = b;
-          if (w < 1 || h < 1) continue;
-          out.set(backendId, {
-            x: Math.round(x + w / 2),
-            y: Math.round(y + h / 2),
-            w: Math.round(w),
-            h: Math.round(h),
-            top: Math.round(y),
-          });
-        }
-      }
+      return this._indexBoxesFromSnapshot(snap, wanted);
     } catch (e) {
       // fall through — caller degrades to no geometry
+      return new Map();
     }
-    return out;
   }
 
   /** Get element geometry without Runtime, via DOM.getBoxModel. */
@@ -202,12 +222,53 @@ class NoRunSession {
    * Returns one line per actionable element with a stable @ref.
    */
   async snap({ maxText = 80, includeLandmarks = true, withGeometry = true, maxRefs = 400 } = {}) {
-    const { nodes } = await this.client.send('Accessibility.getFullAXTree');
+    // (A) Parallelize independent CDP reads. They share one WebSocket but the
+    // browser still overlaps the heavy work — measured ~1.7–2.5x wall speedup.
+    // (B) Cache viewport dimensions; scrollY is NOT cached (changes every scroll).
+    //     When withGeometry, scrollY comes free from DOMSnapshot.scrollOffsetY.
+    const needDims = !this._vpCache;
 
-    const layout = await this.client.send('Page.getLayoutMetrics');
-    const vpH = layout.cssLayoutViewport.clientHeight;
-    const vpW = layout.cssLayoutViewport.clientWidth;
-    const scrollY = layout.cssVisualViewport.pageY || 0;
+    const axP = this.client.send('Accessibility.getFullAXTree');
+    const dsP = withGeometry
+      ? this.client.send('DOMSnapshot.captureSnapshot', {
+          computedStyles: [],
+          includeDOMRects: true,
+        }).catch(() => null)
+      : Promise.resolve(null);
+    const layP = needDims
+      ? this.client.send('Page.getLayoutMetrics')
+      : Promise.resolve(null);
+    // Overlap URL lookup too — previously a serial tail RTT after the big three.
+    const urlP = this.currentUrl();
+
+    const [axRes, ds, layout, url] = await Promise.all([axP, dsP, layP, urlP]);
+    const { nodes } = axRes;
+
+    let vpW;
+    let vpH;
+    let scrollY = 0;
+    if (layout) {
+      vpW = layout.cssLayoutViewport.clientWidth;
+      vpH = layout.cssLayoutViewport.clientHeight;
+      scrollY = layout.cssVisualViewport.pageY || 0;
+      this._vpCache = { vpW, vpH };
+    } else {
+      vpW = this._vpCache.vpW;
+      vpH = this._vpCache.vpH;
+    }
+
+    // Fresh scroll position: prefer DOMSnapshot (already paid for with geometry).
+    if (ds && ds.documents && ds.documents[0] && typeof ds.documents[0].scrollOffsetY === 'number') {
+      scrollY = ds.documents[0].scrollOffsetY || 0;
+    } else if (!layout && !withGeometry) {
+      // No DS and dims cached: still need live scrollY for the header.
+      const lay2 = await this.client.send('Page.getLayoutMetrics');
+      scrollY = lay2.cssVisualViewport.pageY || 0;
+      // Opportunistically refresh dims in case of an unnoticed resize.
+      vpW = lay2.cssLayoutViewport.clientWidth;
+      vpH = lay2.cssLayoutViewport.clientHeight;
+      this._vpCache = { vpW, vpH };
+    }
 
     this.refs.clear();
     const lines = [];
@@ -238,10 +299,11 @@ class NoRunSession {
       candidates.push({ node, role, name, interactive });
     }
 
-    // Pass 2: ONE batched geometry call for all candidates.
+    // Pass 2: geometry from the already-fetched DOMSnapshot (no second CDP call).
     let boxes = new Map();
-    if (withGeometry && candidates.length) {
-      boxes = await this._boxesBatch(candidates.map((c) => c.node.backendDOMNodeId));
+    if (withGeometry && candidates.length && ds) {
+      const wanted = new Set(candidates.map((c) => c.node.backendDOMNodeId));
+      boxes = this._indexBoxesFromSnapshot(ds, wanted);
     }
 
     for (const c of candidates) {
@@ -286,7 +348,6 @@ class NoRunSession {
     const vp = lines.filter((l) => l.inViewport).sort((a, b) => a.top - b.top);
     const rest = lines.filter((l) => !l.inViewport);
 
-    const url = await this.currentUrl();
     const header =
       `# ${url}\n# viewport ${vpW}x${vpH} | scrollY ${Math.round(scrollY)} | ` +
       `${vp.length} visible / ${lines.length} total refs`;
@@ -375,9 +436,19 @@ class NoRunSession {
   async press(key) { return this._key(key); }
 
   async scroll(dy = 600) {
-    const layout = await this.client.send('Page.getLayoutMetrics');
-    const x = Math.round(layout.cssLayoutViewport.clientWidth / 2);
-    const y = Math.round(layout.cssLayoutViewport.clientHeight / 2);
+    let vpW;
+    let vpH;
+    if (this._vpCache) {
+      vpW = this._vpCache.vpW;
+      vpH = this._vpCache.vpH;
+    } else {
+      const layout = await this.client.send('Page.getLayoutMetrics');
+      vpW = layout.cssLayoutViewport.clientWidth;
+      vpH = layout.cssLayoutViewport.clientHeight;
+      this._vpCache = { vpW, vpH };
+    }
+    const x = Math.round(vpW / 2);
+    const y = Math.round(vpH / 2);
     await this.client.send('Input.dispatchMouseEvent', {
       type: 'mouseWheel', x, y, deltaX: 0, deltaY: dy,
     });
