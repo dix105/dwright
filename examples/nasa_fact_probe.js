@@ -1,0 +1,3 @@
+const { NoRunSession } = require('../src/norun');
+function norm(t){return t.replace(/\s+/g,' ').trim();}
+(async()=>{const s=new NoRunSession();await s.attach(process.env.DW_CDP||'http://127.0.0.1:55637');for(const [p,u] of [['Mars','https://science.nasa.gov/mars/facts/'],['Jupiter','https://science.nasa.gov/jupiter/jupiter-facts/']]){await s.goto(u,{settle:1800});const t=norm(await s.pageText({maxChars:30000}));console.log('\n### '+p+' NASA len='+t.length);for(const k of ['day','year','moons','million miles','kilometers','diameter','gravity','rotation','orbit']){const i=t.toLowerCase().indexOf(k);if(i>=0)console.log(k+': '+t.slice(Math.max(0,i-180),i+420));}}process.exit(0)})().catch(e=>{console.error(e.stack);process.exit(1)});

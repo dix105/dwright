@@ -22,17 +22,35 @@ CDP domain against a running profile shows exactly what's blocked:
 BLOCK  Runtime.evaluate            -> "Browser automation requires a paid Donut Browser plan"
 BLOCK  Runtime.callFunctionOn      -> same
 
-ALLOW  Accessibility.getFullAXTree      (636 KB on a typical page)
-ALLOW  DOMSnapshot.captureSnapshot      (117 KB)
-ALLOW  DOM.getDocument / getBoxModel / scrollIntoViewIfNeeded
+ALLOW  DOM.querySelector / querySelectorAll     real CSS selectors
+ALLOW  DOM.performSearch                        CSS + XPath + plain-text search
+ALLOW  DOM.getOuterHTML / getAttributes / describeNode
+ALLOW  Accessibility.getFullAXTree              (636 KB on a typical page)
+ALLOW  DOMSnapshot.captureSnapshot              (117 KB, 31k nodes w/ attributes)
+ALLOW  DOM.getBoxModel / scrollIntoViewIfNeeded
 ALLOW  Input.dispatchMouseEvent / dispatchKeyEvent / insertText
 ALLOW  Page.navigate / captureScreenshot / getLayoutMetrics
-ALLOW  Network.enable
+ALLOW  Network.enable / getResponseBody
 ```
 
 **Playwright and Puppeteer both die here**, because they implement essentially everything
 — `page.title()`, `page.content()`, `locator.click()`, every wait — on top of `Runtime`
 evaluation.
+
+But note what is *not* blocked. The obvious conclusion — "no JS execution, so scrape flat
+text with regex" — is **wrong**. The CDP `DOM` domain ships its own selector engine and
+HTML serializer, completely independent of `Runtime`, and none of it is gated. Verified
+against a gated profile on a single Wikipedia page:
+
+```
+DOM.querySelectorAll('table.infobox tr')                    -> 51 nodes
+DOM.performSearch('//table[contains(@class,"infobox")]//th') -> 50 nodes   (XPath)
+DOM.performSearch('Mean radius')                             ->  2 nodes   (free text)
+DOM.querySelectorAll('a[href]')                              -> 4,618 nodes
+DOMSnapshot node arrays                    -> 31,132 nodes with attributes + parentIndex
+```
+
+So you get real structured extraction, not regex archaeology. `src/query.js` wraps this.
 
 A harness that never touches `Runtime` works fine. And it turns out to be *better* for
 this use case: every click is a synthesized mouse event at real coordinates with human
@@ -173,6 +191,33 @@ await s.screenshot('shot.jpg');
 | `screenshot(path)` | JPEG capture |
 | `currentUrl()` | Via `Page.getFrameTree` |
 
+### `session.q` — selector-based extraction (`src/query.js`)
+
+Available on any attached session. Uses the DOM domain only, so it works on gated profiles.
+
+| Method | Description |
+|---|---|
+| `q.queryAll(css)` | CSS selector -> array of nodeIds |
+| `q.queryOne(css)` | First match, or null |
+| `q.extract(css, {limit, withAttrs, withHtml})` | `[{text, html?, attrs?}]` per match |
+| `q.table(css)` | Label -> value map from a `<tr><th>/<td>` table (infoboxes, spec tables) |
+| `q.search(query)` | CSS **or** XPath **or** plain text -> nodeIds |
+| `q.xpath(expr)` | XPath -> array of text |
+| `q.links({selector, limit})` | `[{href, text, title}]` with absolute URLs |
+| `q.html(nodeId)` / `q.text(nodeId)` / `q.attrs(nodeId)` | Per-node access |
+
+```js
+await s.goto('https://en.wikipedia.org/wiki/Mars');
+
+const infobox = await s.q.table('table.infobox tr');
+// { 'Mean radius': '3389.5±0.2 km[b][6][7]',
+//   'Surface gravity': '3.72076 m/s2 (0.3794 g0)[11]',
+//   'Satellites': '2 (Phobos and Deimos)', ... }   41 rows parsed
+
+const intro = await s.q.xpath('//div[contains(@class,"mw-content-ltr")]/p[position()<=2]');
+const links = await s.q.links({ selector: '#bodyContent a[href^="/wiki/"]' });
+```
+
 ### `discover`
 
 | Function | Description |
@@ -217,15 +262,20 @@ from "this element genuinely doesn't exist".
 ## Repo layout
 
 ```
-cli.js                 command-line interface
-src/norun.js           the production harness (Runtime-free) — use this
-src/discover.js        profile + CDP port discovery, SSH tunneling
-src/snapshot.js        DOM-based compressor (needs Runtime; for normal Chromium)
-src/dwright.js         Playwright session + script REPL (normal Chromium only)
-src/bench.js           token benchmark: raw a11y tree vs compressed
-src/e2e-norun.js       end-to-end proof against a live profile
-src/perf.js            snapshot latency benchmark
-src/identity.js        exit IP / fingerprint verification
+cli.js                      command-line interface
+src/norun.js                the production harness (Runtime-free) — use this
+src/query.js                CSS/XPath/text extraction via the DOM domain
+src/discover.js             auto-discovery of profiles + CDP ports, local or over SSH
+src/resolve.js              endpoint resolution (DW_CDP / DW_SSH / local)
+src/snapshot.js             DOM-based compressor for ordinary Chromium
+src/dwright.js              Playwright session + script-block REPL for ordinary Chromium
+src/bench.js                token benchmark: raw a11y tree vs compressed
+src/e2e-norun.js            end-to-end proof against a live profile
+src/perf.js                 snapshot latency benchmark
+src/identity.js             exit IP / fingerprint verification
+src/probe-cdp.js            which CDP methods a profile allows/blocks
+src/probe-alternatives.js   proves DOM-domain querying works while Runtime is gated
+examples/structured-extract.js   multi-page structured extraction + synthesis
 ```
 
 `snapshot.js` and `dwright.js` target ordinary Chromium where `Runtime` is available.
@@ -237,9 +287,12 @@ DonutBrowser profiles, use `norun.js`.
 
 ## Limits
 
-- **No JS evaluation against gated profiles.** Data extraction goes through the
-  accessibility tree and `DOMSnapshot` rather than `querySelectorAll`. In practice this
-  covers most agent work, but it is a real constraint.
+- **No JS evaluation against gated profiles.** You cannot run arbitrary in-page
+  JavaScript. But you *can* use real CSS selectors, XPath, and HTML serialization via the
+  DOM domain (see `src/query.js`) — the practical loss is much smaller than it first
+  appears. What you genuinely lose: computed styles, live JS state, and anything that
+  requires calling a page function.
+- **Shadow DOM** needs `pierce: true` on `DOM.getDocument`; not enabled by default.
 - **CDP ports change on every profile launch.** Use `discover()` rather than hardcoding.
 - **One CDP port per profile**; multiple profiles need multiple tunnels.
 

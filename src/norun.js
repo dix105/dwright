@@ -21,6 +21,7 @@
  */
 
 const { chromium } = require('playwright-core');
+const { Query } = require('./query');
 
 const ROLE_SKIP = new Set([
   'none', 'presentation', 'generic', 'InlineTextBox', 'StaticText', 'LineBreak',
@@ -55,6 +56,8 @@ class NoRunSession {
     await this.client.send('Page.enable');
     await this.client.send('DOM.enable');
     await this.client.send('Accessibility.enable');
+    // Selector-based extraction (CSS/XPath/text) — no Runtime domain needed.
+    this.q = new Query(this);
     return this;
   }
 
@@ -66,12 +69,26 @@ class NoRunSession {
       await this.client.send('Page.enable');
       await this.client.send('DOM.enable');
       await this.client.send('Accessibility.enable');
+      this.q = new Query(this);
     }
     return this;
   }
 
+  /**
+   * Close the session.
+   *
+   * BUGFIX: closing only the page leaves the CDP WebSocket open, which keeps
+   * Node's event loop alive — batch scripts appeared to "hang" after finishing
+   * their work and only died on the shell timeout. We now also detach the CDP
+   * session and close the browser transport (the underlying browser process is
+   * NOT killed; connectOverCDP only disconnects).
+   */
   async close(closePage = true) {
     if (closePage && this.page) await this.page.close().catch(() => {});
+    if (this.client) await this.client.detach().catch(() => {});
+    if (this.browser) await this.browser.close().catch(() => {});
+    this.client = null;
+    this.page = null;
   }
 
   /** Navigate without Runtime: Page.navigate + wait for load lifecycle. */
@@ -85,6 +102,7 @@ class NoRunSession {
     await loaded;
     await this._sleep(settle);
     this.refs.clear();
+    if (this.q) this.q.reset(); // cached DOM document is stale after navigation
     return res;
   }
 
