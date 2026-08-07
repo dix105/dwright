@@ -271,9 +271,48 @@ three fresh copies, which produced three different GPUs including one that was s
 X11 client. Moving an existing profile between X11 and Wayland changes nothing.
 *Copying* a profile directory does mint a new identity, so copy deliberately.
 
+### Matching the display to the profile's spoofed window size
+
+Wayfern randomises the window dimensions it reports to JavaScript, per profile — the
+same treatment it gives the GPU string. But it only spoofs the JS properties. The page
+still *renders* at the full display size, so `document.documentElement.clientWidth`
+keeps the real value, producing a combination no real browser can generate:
+
+```
+window.outerWidth       980    <- spoofed
+window.innerWidth       960    <- spoofed
+document...clientWidth 1869    <- NOT spoofed, the true render width
+```
+
+A 1869px document cannot fit in a 960px viewport. Chrome's own layout engine confirms
+the spoof is cosmetic: `Page.getLayoutMetrics` reported a real 1885px viewport.
+Verified as Wayfern-specific by running plain Chromium with identical flags on the same
+display — it reported a consistent 1919/1919/1888.
+
+The fix is *not* to override the window size. Forcing it with `Browser.setWindowBounds`
+or `Emulation.setDeviceMetricsOverride` would overwrite Donut's deliberate per-profile
+randomisation, and the emulation flags are themselves detectable. Instead, shrink the
+compositor output to whatever the profile claims:
+
+```bash
+node examples/fit-screen.js            # report what the profile claims vs what renders
+node examples/fit-screen.js --apply    # resize the sway output to match
+```
+
+`launch-wayvnc.sh` does this automatically (set `FIT_SCREEN=0` to skip). Measured
+before and after on the same profile:
+
+```
+before   document 1869px inside a 960px viewport   IMPOSSIBLE
+after    document  949px inside a 960px viewport   OK
+```
+
+The fingerprint is untouched — WebDriver still absent, plugins 5, locale still matched
+to the proxy, GPU string unchanged. Only the display resolution moved. This only works
+on the Wayland path, since it needs a compositor that can resize an output at runtime.
+
 Full methodology, raw benchmark output, and a 58-row fingerprint diff are in
-[WAYVNC_COMPARISON.md](WAYVNC_COMPARISON.md), including a known Chromium bug where
-`window.outerWidth` under Wayland reports 980 despite a correct 1920-wide surface.
+[WAYVNC_COMPARISON.md](WAYVNC_COMPARISON.md).
 
 Both scripts bind VNC to localhost only. Reach them over an SSH tunnel:
 
@@ -544,6 +583,8 @@ src/perf.js                 snapshot latency benchmark
 src/identity.js             exit IP / fingerprint verification
 scripts/launch-visible.sh   headed browser on Xvfb + x11vnc
 scripts/launch-wayvnc.sh    headed browser on sway + wayvnc (lower latency)
+examples/fit-screen.js      match display size to the profile's spoofed window
+examples/geometry-check.js  verify reported window geometry is internally consistent
 examples/vnc-bench.js       RFB framebuffer latency benchmark
 examples/vnc-load.js        keeps the screen changing while benchmarking
 src/apitap.js               capture + replay the site's own API calls

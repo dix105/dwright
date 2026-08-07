@@ -153,11 +153,25 @@ else
     || die "browser failed to expose CDP — see /tmp/dw-wayland-browser.log"
 fi
 
-# Force fullscreen even if the window appeared before the rules were reloaded.
-sleep 1
-swaymsg '[app_id="^chrom"] fullscreen enable' >/dev/null 2>&1 || true
-GEOM="$(swaymsg -t get_tree 2>/dev/null | grep -o '"width": [0-9]*' | head -3 | tr '\n' ' ')"
-log "compositor geometry: $GEOM"
+# --- match the display to the profile's spoofed window size --------------
+# Wayfern randomises the window dimensions it reports to JavaScript, per profile.
+# But it only spoofs the JS properties — the page still RENDERS at the full display
+# size, so document.documentElement.clientWidth stays at the real width. That yields
+# an impossible combination (a 1869px document inside a 960px viewport) which no real
+# browser can produce.
+#
+# Rather than override the spoof (which would fight the anti-detect layer and is
+# itself detectable), shrink the compositor output to whatever the profile claims.
+# Then the render genuinely matches the claim and every value is consistent.
+if [ "${FIT_SCREEN:-1}" = "1" ] && [ -f "$(dirname "$0")/../examples/fit-screen.js" ]; then
+  log "matching display to the profile's reported window size"
+  DW_CDP="http://127.0.0.1:$CDP_PORT" SWAY_OUTPUT=HEADLESS-1 \
+    node "$(dirname "$0")/../examples/fit-screen.js" --apply 2>&1 \
+    | sed 's/^/  /' || log "fit-screen skipped (non-fatal)"
+fi
+
+GEOM="$(swaymsg -t get_outputs 2>/dev/null | grep -o '"width": [0-9]*' | head -1)"
+log "compositor output: $GEOM"
 
 # --- start wayvnc -----------------------------------------------------------
 if ss -tln 2>/dev/null | grep -q ":$VNC_PORT "; then
