@@ -22,6 +22,8 @@
 
 const { chromium } = require('playwright-core');
 const { Query } = require('./query');
+const { ApiTap } = require('./apitap');
+const skills = require('./skills');
 
 const ROLE_SKIP = new Set([
   'none', 'presentation', 'generic', 'InlineTextBox', 'StaticText', 'LineBreak',
@@ -66,7 +68,20 @@ class NoRunSession {
     await this.client.send('Accessibility.enable');
     // Selector-based extraction (CSS/XPath/text) — no Runtime domain needed.
     this.q = new Query(this);
+    // Capture and replay the site's own API calls instead of scraping the DOM.
+    this.api = new ApiTap(this);
     return this;
+  }
+
+  /**
+   * Site knowledge relevant to the current page, loaded on demand.
+   * Packs declare their own url/keyword triggers, so nothing is loaded until it
+   * actually applies — see src/skills.js.
+   * @param {string} [task] optional task text, for keyword triggers
+   */
+  async knowledge(task = '') {
+    const url = await this.currentUrl().catch(() => '');
+    return skills.select({ url, task });
   }
 
   async useExistingPage(index = 0) {

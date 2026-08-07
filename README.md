@@ -347,6 +347,97 @@ const intro = await s.q.xpath('//div[contains(@class,"mw-content-ltr")]/p[positi
 const links = await s.q.links({ selector: '#bodyContent a[href^="/wiki/"]' });
 ```
 
+### `session.api` — API-over-DOM (`src/apitap.js`)
+
+Capture the site's own network calls, then reuse them. A replayed request carries the
+same cookies, auth headers, and client-version headers as the site's own traffic —
+because it *is* the site's own request shape. Structured JSON, no selector rot, one
+request instead of a full page render. Uses the Network domain, never Runtime.
+
+| Method | Description |
+|---|---|
+| `api.record({filter, includeAll})` | Start capturing API-shaped requests |
+| `api.stop({withBodies, maxBodyChars})` | Stop and return captures with parsed `.json` |
+| `api.getJson(url)` | GET a JSON endpoint using the browser's session |
+| `api.replay(call, overrides)` | Re-issue a captured call with modified params |
+| `ApiTap.summarize(calls)` | Compact one-line-per-call listing for an agent |
+
+```js
+await s.api.record();
+await s.goto('https://hn.algolia.com/?q=browser+automation', { settle: 6000 });
+const calls = await s.api.stop();
+// GET 200 .../1/indexes/Item_dev/query?... (33079b json)
+
+const r = await s.api.getJson('https://hn.algolia.com/api/v1/search?query=anti+detect+browser');
+r.json.nbHits;   // 166 — structured, no DOM parsing
+```
+
+### `session.knowledge()` — context-triggered site packs (`src/skills.js`)
+
+Site knowledge is valuable but expensive. Packs in `packs/` declare their own triggers
+in frontmatter, and only matching packs are loaded — a pack costs zero tokens until it
+is relevant.
+
+```yaml
+---
+name: linear
+autoInject:
+  url: [linear.app, linear.new]
+  keywords: [linear, issue tracker]
+---
+```
+
+```js
+const k = await s.knowledge('find the issue tracker');
+k.packs;         // [{ name: 'linear', why: ['url:linear.app'] }]
+k.bytesLoaded;   // 780 of 9321 available (8%)
+```
+
+Measured selectivity on the bundled packs:
+
+```
+github.com/browser-use          -> github     1835b of 9321b (20%)
+en.wikipedia.org/wiki/Mars      -> wikipedia  1106b of 9321b (12%)
+"search google for AI agents"   -> google-search (matched out of word order)
+"nothing relevant here"         -> none          0b (0%)
+```
+
+Packs document **canonical URLs and keyboard shortcuts, not CSS selectors** — selectors
+break on every redesign, while `https://linear.new` and "press `C` to create an issue"
+survive for years. Keyboard-driving is also more reliable than clicking, since it does
+not depend on element geometry or overlays.
+
+Bundled: `github`, `linkedin`, `linear`, `youtube`, `google-search`, `x-twitter`,
+`wikipedia`.
+
+### Serial pacing for detection-sensitive endpoints (`src/ratelimit.js`)
+
+**Never run search queries in parallel.** Parallel bursts trigger CAPTCHA even when
+every individual query looks completely normal — the signal is the timing signature,
+not the content. A human does not issue five searches in the same 200 ms.
+
+```js
+const { queueFor, noParallel } = require('./src/ratelimit');
+
+const q = queueFor('search');                       // 3-8s randomised gaps
+const results = await q.map(queries, (query) => search(query));   // strictly serial
+
+const guarded = noParallel(search, 'search');       // throws loudly on overlap
+```
+
+Real output — gaps are randomised, never simultaneous:
+
+```
+alpha    fired at +1ms
+beta     fired at +1178ms
+gamma    fired at +2327ms
+parallel guard: first=fulfilled, second=rejected
+```
+
+Presets: `search` (3-8s), `social` (1.5-4.5s), `browse` (0.8-2.5s), `api` (0.2-0.6s).
+Note this rule is about *detection-sensitive* endpoints specifically — benign public
+APIs (YouTube metadata, transcripts) can be fetched concurrently without issue.
+
 ### `discover`
 
 | Function | Description |
@@ -402,6 +493,10 @@ src/bench.js                token benchmark: raw a11y tree vs compressed
 src/e2e-norun.js            end-to-end proof against a live profile
 src/perf.js                 snapshot latency benchmark
 src/identity.js             exit IP / fingerprint verification
+src/apitap.js               capture + replay the site's own API calls
+src/skills.js               autoInject: context-triggered site-pack loading
+src/ratelimit.js            serial pacing for detection-sensitive endpoints
+packs/                      site packs (canonical URLs + shortcuts, not selectors)
 src/proxy-auth.js           local shim injecting proxy credentials for the browser
 src/rotate.js               mobile-IP rotation + exit-IP check
 src/probe-cdp.js            which CDP methods a profile allows/blocks
@@ -446,6 +541,12 @@ The design borrows deliberately from work worth reading:
   paint-order analysis, and the watchdog pattern for production hardening.
 - **[DonutBrowser](https://github.com/zhom/donutbrowser)** — the profile, fingerprint,
   and proxy substrate this rides on.
+
+Three patterns here come specifically from studying Aside's shipped skill set: the
+`autoInject` frontmatter trigger mechanism, the serial-query rule for search engines
+(their google-search skill warns that parallel bursts trigger CAPTCHA even when each
+query looks normal), and site packs written as canonical URLs plus keyboard shortcuts
+rather than selector lists.
 
 ## License
 
